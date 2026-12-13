@@ -1,0 +1,36 @@
+{
+  "name": "qa-browser",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "packageManager": "pnpm@10.22.0",
+  "bin": {
+    "runner": "./dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": ["dist", "README.md", "docs"],
+  "scripts": {
+    "build": "tsc",
+    "test": "pnpm run build && node --test test/*.test.mjs",
+    "benchmark": "node scripts/benchmark.mjs",
+    "demo": "node scripts/demo.mjs"
+  },
+  "dependencies": {
+    "ajv": "8.17.1",
+    "commander": "14.0.2",
+    "playwright": "1.66.0",
+    "zod": "4.1.13"
+  },
+  "devDependencies": {
+    "@types/node": "22.19.1",
+    "typescript": "5.9.3"
+  }
+}

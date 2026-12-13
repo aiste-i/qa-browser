@@ -1,0 +1,6 @@
+node_modules/
+dist/
+.browser/
+.playwright-cli/
+releases/
+*.log
