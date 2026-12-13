@@ -2,8 +2,10 @@
 
 ## Prepare a release candidate
 
+Use `pnpm` in macOS Terminal and `pnpm.cmd` in Windows PowerShell. Follow the [quickstart](quickstart.md) for platform setup.
+
 1. Use Node.js 22.21.1 and pnpm 10.22.0. Run `pnpm install --frozen-lockfile` and `pnpm exec playwright install chromium firefox webkit`.
-2. Run `pnpm test`. The suite covers the CLI entry points, isolation, renewal, compatibility, observation, diagnostics, and dashboard. Run the GitHub workflow on Windows and Linux when the repository is connected to GitHub.
+2. Run `pnpm test` on each target platform. The suite covers the CLI entry points, isolation, renewal, compatibility, observation, diagnostics, and dashboard. The existing GitHub workflow covers Windows and Linux. Run the suite on a Mac for a macOS pilot.
 3. Run `pnpm benchmark 5 benchmark.json`. Use a quiet machine. Compare ranges and verify the exit code and the independent write counts before interpreting the samples.
 4. Run `pnpm pack` to create the local distribution. Archive the tarball, source and lockfile, Node version, Playwright version, and browser versions together. Keep the last validated bundle and its browsers available before moving users to the new bundle.
 
@@ -12,6 +14,8 @@ The benchmark rotates the run order across the direct Playwright SDK, stock CLI,
 ## Test with two teams
 
 Ask each team to run the acceptance suite from its own clean checkout and keep its version and benchmark output. Have each team select one QA-only application and an unrelated workspace with a reviewed local script.
+
+Use the [team rollout guide](teams.md) to set up shared jobs, environment presets, and script approvals.
 
 | Trial | Pass condition |
 |---|---|
