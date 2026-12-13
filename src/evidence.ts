@@ -28,6 +28,7 @@ export class Evidence {
     try {
       const url = new URL(value);
       if (!["http:", "https:"].includes(url.protocol)) return "[unavailable URL]";
+      if (value === url.origin) return url.origin;
       const path = url.pathname.replace(/\/(?:reset|token|secret|auth|verify|invite|session)\/[^/]+/gi, "/[redacted]");
       return url.origin + path;
     } catch { return "[unavailable URL]"; }

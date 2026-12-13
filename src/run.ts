@@ -14,7 +14,7 @@ export type RunOptions = { concurrency?: number; timeoutMs?: number; signal?: Ab
 export type Result = Execution & {
   runId: string; id: string; environmentId: string; effectiveEnvironment?: Awaited<ReturnType<Session["effective"]>>;
   evidenceId?: string; videoId?: string; recordingError?: "video_unavailable";
-  elapsedMs: number; queueMs: number; truncated: boolean;
+  elapsedMs: number; queueMs: number; truncated: boolean; captureTruncated: boolean;
 };
 
 const evidenceDirectory = join(dataDir, "evidence");
@@ -37,11 +37,12 @@ export async function readEvidence(id: string, cursor = 0, limit = 50) {
   const key = z.uuid().parse(id);
   z.number().int().nonnegative().parse(cursor);
   z.number().int().min(1).max(200).parse(limit);
-  const record: { events: Array<{ sequence: number }>; coverage: unknown; truncated: boolean } =
+  const record: { events: Array<{ sequence: number }>; coverage: unknown; truncated: boolean; captureTruncated?: boolean } =
     JSON.parse(await readFile(join(evidenceDirectory, key + ".json"), "utf8"));
   const available = record.events.filter(event => event.sequence > cursor);
   const events = available.slice(0, limit);
   return { events, coverage: record.coverage, cursor: events.at(-1)?.sequence ?? cursor,
+    captureTruncated: record.captureTruncated ?? false,
     truncated: available.length > events.length || record.truncated };
 }
 
@@ -80,7 +81,7 @@ export async function run(raw: readonly Job[], options: RunOptions = {}): Promis
       const blank = (action: Execution["action"], code: string): Result => ({
         ...base, action, code, verification: "unverified", executed: 0, skipped: steps,
         checks: job.checks.map((_, index) => ({ index, status: "skipped" })),
-        elapsedMs: Math.round(performance.now() - queueEnd), truncated: false,
+        elapsedMs: Math.round(performance.now() - queueEnd), truncated: false, captureTruncated: false,
       });
       if (signal.aborted || queueEnd >= deadline) {
         results[position] = blank("skipped", "run_interrupted");
@@ -129,7 +130,8 @@ export async function run(raw: readonly Job[], options: RunOptions = {}): Promis
         results[position] = { ...base, ...execution, evidenceId, videoId: keepVideo ? candidateVideo : undefined,
           recordingError, effectiveEnvironment,
           code: execution.code ?? (job.capture && !evidenceId ? "evidence_unavailable" : undefined),
-          elapsedMs: Math.round(performance.now() - queueEnd), truncated: timeline.truncated };
+          elapsedMs: Math.round(performance.now() - queueEnd), truncated: timeline.truncated,
+          captureTruncated: timeline.captureTruncated };
       } catch (error) {
         results[position] = signal.aborted ? blank("skipped", "run_interrupted") :
           blank(error instanceof RunnerError ? "blocked" : "error",

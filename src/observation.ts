@@ -11,7 +11,7 @@ type Network = Base & {
   source: "network"; origin: string; path: string; method: string;
   outcome?: "finished" | "failed"; status?: number; settledAt?: number; responseAt?: number;
 };
-type DataLayer = Base & { source: "dataLayer"; fields: Record<string, Primitive> };
+type DataLayer = Base & { source: "dataLayer"; fields: Record<string, Primitive>; omitted?: string[] };
 type Event = Network | DataLayer;
 type ObservedCheck = Extract<Check, { kind: "count" | "field" }>;
 
@@ -30,7 +30,8 @@ export class Observation {
   private pageSequence = 0;
   private frameSequence = 0;
   private bytes = 0;
-  private dataLayerReady?: () => Promise<boolean>;
+  private captureTruncated = false;
+  private dataLayerReady?: () => Promise<boolean | undefined>;
 
   constructor(private readonly policy: Capture | undefined, private readonly evidence: Evidence) {}
 
@@ -65,6 +66,7 @@ export class Observation {
   private append(event: Event) {
     const bytes = Buffer.byteLength(JSON.stringify(event));
     if (this.events.length >= (this.policy?.maxEvents ?? 0) || this.bytes + bytes > 262_144) {
+      this.captureTruncated = true;
       this.gap(event.source);
       return false;
     }
@@ -119,19 +121,27 @@ export class Observation {
           typeof message.document !== "string" || message.document.length > 80) return;
       this.documents.set(frame, message.document);
       if ("ready" in message) return;
-      if ("gap" in message) { this.gap("dataLayer"); return; }
+      if ("gap" in message) {
+        if (message.gap === "capacity") this.captureTruncated = true;
+        this.gap("dataLayer");
+        return;
+      }
       if (this.muted) return;
       if (!("fields" in message) || !message.fields || typeof message.fields !== "object") return;
       const value = message.fields as Record<string, unknown>;
+      const omitted: string[] = [];
       const selected: Record<string, Primitive> = {};
       for (const field of fields) {
+        if (!Object.hasOwn(value, field)) continue;
         const item = value[field];
-        if (typeof item === "string" && item.length <= 512 || typeof item === "number" && Number.isFinite(item) ||
+        if (Array.isArray(item) && item.length === 0) omitted.push(field);
+        else if (typeof item === "string" && item.length <= 512 || typeof item === "number" && Number.isFinite(item) ||
             typeof item === "boolean" || item === null) selected[field] = item;
       }
       this.append({
         ...this.identity(frame, message.document), sequence: ++this.sequence,
-        at: performance.now(), source: "dataLayer", fields: selected, step: this.step, operation: this.operation,
+        at: performance.now(), source: "dataLayer", fields: selected, omitted: omitted.length ? omitted : undefined,
+        step: this.step, operation: this.operation,
       });
     });
     await context.addInitScript(({ binding, probe, global, fields, origins, maxEvents }) => {
@@ -157,7 +167,8 @@ export class Observation {
               for (const field of fields) {
                 const descriptor = Object.getOwnPropertyDescriptor(item, field);
                 const entry: unknown = descriptor?.value;
-                if (typeof entry === "string" && entry.length <= 512 || typeof entry === "number" ||
+                if (typeof entry === "string" && entry.length > 512) picked[field] = [];
+                else if (typeof entry === "string" || typeof entry === "number" ||
                     typeof entry === "boolean" || entry === null) picked[field] = entry;
               }
               return picked;
@@ -173,7 +184,7 @@ export class Observation {
               if ((available < 0 || budget < 0) && !reportedGap) {
                 reportedGap = true;
                 available = 0;
-                emit({ gap: true });
+                emit({ gap: "capacity" });
               }
               available = Math.max(0, available);
             }
@@ -198,7 +209,7 @@ export class Observation {
     }, { binding, probe, global: policy.dataLayer.global, fields, origins, maxEvents: policy.maxEvents });
     this.dataLayerReady = async () => {
       const frames = context.pages().flatMap(page => page.frames()).filter(frame => origins.includes(new URL(frame.url()).origin));
-      if (!frames.length) return false;
+      if (!frames.length) return undefined;
       const active = await Promise.all(frames.map(frame => frame.evaluate(probe => {
         const check = (window as unknown as Record<string, unknown>)[probe];
         return typeof check === "function" && check() === true;
@@ -222,10 +233,13 @@ export class Observation {
       (marks[check.window.fromStep] ?? -Infinity) + check.window.durationMs));
     const wait = Math.ceil(Math.min(last, deadline) - performance.now());
     if (wait > 0) await delay(wait, undefined, { signal }).catch(() => undefined);
-    const dataLayerCovered = !windows.some(({ check }) => check.match.source === "dataLayer") ||
-      !!(this.dataLayerReady && await Promise.race([
-        this.dataLayerReady().catch(() => false), delay(1000, false, { ref: false }),
-      ]));
+    const dataLayerReady = this.dataLayerReady && !signal?.aborted ? await Promise.race([
+      this.dataLayerReady().catch(() => false),
+      delay(1000, false, { ref: false, signal }).catch(() => undefined),
+    ]) : undefined;
+    const dataLayerCovered = dataLayerReady ??
+      !windows.some(({ check }) => check.match.source === "dataLayer");
+    if (dataLayerReady === false) this.gap("dataLayer");
     return windows.map(({ index, check }) => ({
       index, status: this.verifyWindow(check, marks, signal?.aborted ?
         Math.min(deadline, performance.now()) : deadline, dataLayerCovered),
@@ -240,15 +254,19 @@ export class Observation {
     const match = check.match;
     if (match.source === "network" && this.policy.network &&
         (match.origin && !this.policy.network.origins.includes(match.origin) ||
-        match.path && this.policy.network.paths && !this.policy.network.paths.includes(match.path))) return "unknown";
+        this.policy.network.paths && (!match.path || !this.policy.network.paths.includes(match.path)))) return "unknown";
     if (match.source === "dataLayer" && match.event && !this.policy.dataLayer?.fields.includes("event")) return "unknown";
-    const candidates = this.events.filter(event => event.at >= start && event.at < end &&
-      (event.source === "network" && match.source === "network" ?
-        (!match.origin || event.origin === match.origin) && (!match.path || event.path === match.path) &&
-          (!match.method || event.method === match.method) :
-        event.source === "dataLayer" && match.source === "dataLayer" &&
-          (!match.event || event.fields.event === match.event)));
     let unresolved = false;
+    const candidates = this.events.filter(event => {
+      if (event.at < start || event.at >= end) return false;
+      if (event.source === "network" && match.source === "network") {
+        return (!match.origin || event.origin === match.origin) && (!match.path || event.path === match.path) &&
+          (!match.method || event.method === match.method);
+      }
+      if (event.source !== "dataLayer" || match.source !== "dataLayer") return false;
+      if (match.event && event.omitted?.includes("event")) unresolved = true;
+      return !match.event || event.fields.event === match.event;
+    });
     const matches = candidates.filter(event => {
       if (event.source !== "network" || match.source !== "network") return true;
       if (match.status !== undefined && (event.responseAt ?? Infinity) >= end) {
@@ -270,6 +288,7 @@ export class Observation {
     if (!item) return "fail";
     if (sensitive(check.field)) return "unknown";
     if (item.source === "dataLayer" && !this.policy.dataLayer?.fields.includes(check.field)) return "unknown";
+    if (item.source === "dataLayer" && item.omitted?.includes(check.field)) return "unknown";
     if (item.source === "network" &&
         (check.field === "status" && (item.responseAt ?? Infinity) >= end ||
         check.field === "outcome" && (item.settledAt ?? Infinity) >= end)) return "unknown";
@@ -285,11 +304,16 @@ export class Observation {
     const events = this.events.filter(event => event.sequence > cursor).slice(0, limit);
     const next = events.at(-1)?.sequence ?? cursor;
     return {
-      events: events.map(event => this.evidence.json(event.source === "network" ? {
-        ...event, path: this.evidence.url(event.origin + event.path).slice(event.origin.length),
-      } : event)),
+      events: events.map(event => {
+        if (event.source === "network") return this.evidence.json({
+          ...event, path: this.evidence.url(event.origin + event.path).slice(event.origin.length),
+        });
+        const { omitted, ...captured } = event;
+        return this.evidence.json(captured);
+      }),
       cursor: next,
       truncated: this.events.some(event => event.sequence > next),
+      captureTruncated: this.captureTruncated,
       coverage: this.summary().coverage,
     };
   }
