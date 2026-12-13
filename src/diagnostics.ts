@@ -176,6 +176,16 @@ async function measure(page: Page, requestedWidth: number): Promise<Sample> {
       }
       return false;
     };
+    const hasTransparentAncestor = (node: Element) => {
+      const parent = (element: Element) => {
+        const tree = element.getRootNode();
+        return element.assignedSlot ?? element.parentElement ?? (tree instanceof ShadowRoot ? tree.host : null);
+      };
+      for (let ancestor = parent(node); ancestor; ancestor = parent(ancestor)) {
+        if (getComputedStyle(ancestor).opacity === "0") return true;
+      }
+      return false;
+    };
     const hit = (x: number, y: number) => {
       let element = document.elementFromPoint(x, y);
       while (element?.shadowRoot) {
@@ -216,7 +226,7 @@ async function measure(page: Page, requestedWidth: number): Promise<Sample> {
         if (!bounds.width || !bounds.height || style.visibility !== "visible" || style.display === "none" ||
             style.opacity === "0") continue;
         const identity = subject(node);
-        if (isControl) {
+        if (isControl && !hasTransparentAncestor(node)) {
           const key = JSON.stringify(identity);
           const existing = controls.get(key);
           if (existing) existing.count++;

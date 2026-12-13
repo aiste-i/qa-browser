@@ -51,6 +51,7 @@ const script = z.object({
 });
 const timeline = z.object({
   events: z.array(z.unknown()).max(200), cursor: z.number().int().nonnegative(), truncated: z.boolean(),
+  captureTruncated: z.boolean().optional(),
   coverage: z.object({ network: label.optional(), dataLayer: label.optional() }).optional(),
 });
 const snapshot = z.object({
@@ -486,6 +487,7 @@ function dashboardClient() {
   let view: View | undefined;
   let details: HTMLElement;
   let previewUrl = "";
+  let liveSessions: Session[] = [];
   let comparableSessions: Session[] = [];
 
   async function get<T>(path: string, body?: unknown, timeout = 10_000): Promise<T> {
@@ -558,7 +560,10 @@ function dashboardClient() {
     ].filter(Boolean);
     if (indicators.length) names.append(make("p", indicators.join(" · "), "muted"));
     const controls = make("div", undefined, "row-actions");
-    const inspect = button("Inspect", () => choose({ kind: "session", session }));
+    const inspect = button("Inspect", () => {
+      const current = liveSessions.find(row => row.id === session.id);
+      if (current) choose({ kind: "session", session: current });
+    });
     inspect.setAttribute("aria-label", "Inspect session " + session.id.slice(0, 8));
     controls.append(pill(session.status ?? "active"), inspect);
     row.append(names, controls);
@@ -654,12 +659,24 @@ function dashboardClient() {
     stateText(byId("run-count"), count(state.runs));
     stateText(byId("attention-count"), state.runs ? String(state.runs.reduce((total, run) => total + run.results.filter(result =>
       result.action !== "completed" || result.verification === "failed" || result.verification === "unknown").length, 0)) : "Unavailable");
+    liveSessions = state.sessions ?? [];
+    if (selected?.kind === "session") {
+      const previous = selected.session;
+      const current = liveSessions.find(row => row.id === previous.id);
+      if (current) {
+        selected.session = current;
+        updateEnvironmentCaption(current.environment);
+        if (viewportKey(previous.environment) !== viewportKey(current.environment)) invalidateViewport();
+        if (activeTab === "Checks" && JSON.stringify(previous.lastExecution?.checks) !== JSON.stringify(current.lastExecution?.checks))
+          displayChecks(current.lastExecution);
+      }
+    }
     replaceList("session-list", state.sessions, "No live sessions.", sessionItem);
     replaceList("run-list", state.runs, "No retained runs.", runItem);
     replaceList("profile-list", state.profiles, "No saved profiles.", profileItem);
     replaceList("script-list", state.scripts, "No workspace scripts.", scriptItem);
     displayOpenForm(state.canOpen, state.profiles);
-    comparableSessions = state.sessions?.filter(session => !session.private && session.status !== "closed") ?? [];
+    comparableSessions = liveSessions.filter(session => !session.private && session.status !== "closed");
     compare.hidden = comparableSessions.length < 2;
   }
   async function refreshState() {
@@ -719,6 +736,23 @@ function dashboardClient() {
     details = make("div", undefined, "detail-content");
     detail.replaceChildren(header, details);
   }
+  function viewportKey(environment?: Environment) {
+    return JSON.stringify([environment?.configuredViewport, environment?.viewport]);
+  }
+  function updateEnvironmentCaption(environment?: Environment) {
+    const caption = detail.querySelector<HTMLElement>(".caption");
+    if (caption) stateText(caption, environmentLabel(environment));
+  }
+  function invalidateViewport() {
+    view = undefined;
+    previewUrl = "";
+    if (activeTab === "Preview") void loadDetail();
+    if (activeTab === "Snapshot") {
+      const snapshot = details.querySelector<HTMLElement>(".snapshot");
+      if (snapshot) stateText(snapshot, "Viewport resized. Refresh the snapshot to see the new layout.");
+      else void loadDetail();
+    }
+  }
   function resizeControls(session: Session) {
     const form = make("form", undefined, "toolbar");
     const width = make("input");
@@ -739,20 +773,17 @@ function dashboardClient() {
     form.addEventListener("submit", async event => {
       event.preventDefault();
       submit.disabled = true;
-      const version = selection;
       stateText(note, "Resizing");
       try {
-        session.environment = await get<Environment>("/api/session/" + session.id + "/resize", {
+        const environment = await get<Environment>("/api/session/" + session.id + "/resize", {
           width: width.valueAsNumber, height: height.valueAsNumber,
         });
-        if (version === selection) {
-          stateText(note, environmentLabel(session.environment));
-          const caption = detail.querySelector<HTMLElement>(".caption");
-          if (caption) stateText(caption, environmentLabel(session.environment));
-          const snapshot = details.querySelector<HTMLElement>(".snapshot");
-          if (snapshot) stateText(snapshot, "Viewport resized. Refresh the snapshot to see the new layout.");
+        stateText(note, environmentLabel(environment));
+        if (selected?.kind === "session" && selected.session.id === session.id) {
+          selected.session = { ...selected.session, environment };
+          updateEnvironmentCaption(environment);
+          invalidateViewport();
         }
-        view = undefined;
         void refreshState();
       } catch (error) { stateText(note, errorMessage(error)); }
       finally { submit.disabled = false; }
@@ -792,6 +823,7 @@ function dashboardClient() {
       coverage.append(item);
     }
     details.append(coverage);
+    if (page.captureTruncated) details.append(make("p", "Capture limit reached. Some events were not recorded.", "muted"));
     const toolbar = make("div", undefined, "toolbar");
     const allSteps = [...new Set(events.flatMap(eventSteps))].sort((a, b) => a - b);
     if (allSteps.length) {
@@ -957,10 +989,21 @@ function dashboardClient() {
             button("Load preview", () => { void loadDetail(false, true); }));
           return;
         }
-        const next = previewUrl || await get<{ mime: string; data: string }>(sessionPath + "preview", { confirmPageContent: true })
-          .then(image => "data:" + image.mime + ";base64," + image.data);
+        if (previewUrl) {
+          const current = await get<Environment>(sessionPath + "environment");
+          if (version !== selection) return;
+          if (viewportKey(item.session.environment) !== viewportKey(current)) {
+            item.session = { ...item.session, environment: current };
+            updateEnvironmentCaption(current);
+            invalidateViewport();
+            return;
+          }
+          displayPreview();
+          return;
+        }
+        const image = await get<{ mime: string; data: string }>(sessionPath + "preview", { confirmPageContent: true });
         if (version !== selection) return;
-        previewUrl = next;
+        previewUrl = "data:" + image.mime + ";base64," + image.data;
         displayPreview();
         return;
       }
@@ -987,7 +1030,7 @@ function dashboardClient() {
       if (!endpoint) { details.replaceChildren(message("Evidence is unavailable for this environment.")); return; }
       const response = await get<Page>(endpoint + "?cursor=" + nextCursor + "&limit=50");
       if (version !== selection) return;
-      latestPage = response;
+      latestPage = { ...response, captureTruncated: latestPage?.captureTruncated || response.captureTruncated };
       events = events.concat(response.events);
       nextCursor = response.cursor;
       displayTimeline();
