@@ -287,24 +287,30 @@ async function validateSeed(key: string, config: Configuration, initial: Seed, s
   }
 }
 
-export async function readProfile(profile: string, options: { signal?: AbortSignal; force?: boolean } = {}) {
+export async function readProfile(profile: string, options: {
+  signal?: AbortSignal; force?: boolean; deadline?: number;
+} = {}) {
   const key = name.parse(profile);
   options.signal?.throwIfAborted();
   const config = await readConfiguration(key);
   const seed = await readSeed(key);
+  options.signal?.throwIfAborted();
   if (!config) return unconfiguredState(seed);
-  const deadline = performance.now() + config.timeoutMs;
+  const deadline = Math.min(performance.now() + config.timeoutMs, options.deadline ?? Infinity);
   const expiry = AbortSignal.timeout(config.timeoutMs);
   const signal = options.signal ? AbortSignal.any([options.signal, expiry]) : expiry;
   const cached = !options.force && reuse(await readValidation(key, config, seed), config, seed);
+  signal.throwIfAborted();
   if (cached) return cached;
   try {
     return await withProfileLock(key, signal, async () => {
       const currentConfig = await readConfiguration(key);
       const currentSeed = await readSeed(key);
+      signal.throwIfAborted();
       if (!currentConfig) return unconfiguredState(currentSeed);
       const currentCached = !options.force &&
         reuse(await readValidation(key, currentConfig, currentSeed), currentConfig, currentSeed);
+      signal.throwIfAborted();
       return currentCached || validateSeed(key, currentConfig, currentSeed, signal, deadline);
     });
   } catch (error) {
@@ -339,6 +345,25 @@ export async function profileStatus(profile: string): Promise<ProfileStatus> {
     status: validation?.status ?? "unvalidated", checkedAt: validation && new Date(validation.checkedAt).toISOString(),
     fresh: validation && config && Date.now() - validation.checkedAt < config.validForMs,
     code: validation?.code };
+}
+
+export async function checkProfile(profile: string): Promise<ProfileStatus> {
+  let code: string | undefined;
+  try { await readProfile(profile, { force: true }); }
+  catch (error) {
+    if (!(error instanceof RunnerError)) throw error;
+    code = error.code;
+  }
+  const { configured, statePresent, fresh } = await profileStatus(profile);
+  const checkedAt = new Date().toISOString();
+  if (!configured && (!code || code === "profile_missing"))
+    return { profile, configured, statePresent, status: "unvalidated", code };
+  const blocked = code && [
+    "profile_missing", "profile_expired", "profile_sign_in_required", "profile_renewal_interrupted",
+    "profile_renewal_failed", "script_missing", "script_not_approved", "script_digest_changed",
+  ].includes(code);
+  return { profile, configured, statePresent, status: code ? blocked ? "blocked" : "unavailable" : "ready",
+    checkedAt, fresh: !code && !!fresh, code };
 }
 
 export async function listProfiles() {

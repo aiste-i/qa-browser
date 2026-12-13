@@ -6,7 +6,7 @@ import { jobs, openOptions, RunnerError } from "./contract.js";
 import { errorCode } from "./evidence.js";
 import { readEvidence, run, videoFile } from "./run.js";
 import { connectLive, listLiveSessions, startLive } from "./live-host.js";
-import { configureProfile, importProfile, listProfiles, profileStatus, readProfile } from "./profile.js";
+import { checkProfile, configureProfile, importProfile, listProfiles } from "./profile.js";
 import { approveScript, listScripts, listScriptStatuses, scriptDigest } from "./script-catalog.js";
 import { report } from "./report.js";
 import { listEnvironments } from "./environments.js";
@@ -150,9 +150,7 @@ cli.command("profile-configure").description("Configure a login probe and option
   .argument("<profile>").argument("<file>").action(async (profile, file) => output(await configureProfile(profile, await input(file))));
 cli.command("profile-check").description("Refresh the profile’s validation status").argument("<profile>")
   .action(async profile => {
-    try { await readProfile(profile, { force: true }); }
-    catch (error) { if (!(error instanceof RunnerError)) throw error; }
-    const status = await profileStatus(profile);
+    const status = await checkProfile(profile);
     output(status);
     if (status.status !== "ready") process.exitCode = 1;
   });

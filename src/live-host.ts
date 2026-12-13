@@ -9,7 +9,7 @@ import { z } from "zod";
 import { openOptions, RunnerError, target, type OpenOptions } from "./contract.js";
 import { errorCode } from "./evidence.js";
 import { dataDir } from "./profile.js";
-import { open } from "./session.js";
+import { openSession } from "./session.js";
 
 const directory = join(dataDir, "sessions");
 const idleMs = 10 * 60_000;
@@ -61,17 +61,18 @@ export async function listLiveSessions() {
 }
 
 export async function startLive(raw: OpenOptions) {
-  const options = openOptions.parse(raw);
+  const options = openOptions.parse({ ...raw,
+    timeoutMs: raw.timeoutMs ?? (raw.connection?.mode === "attached" ? 120_000 : undefined) });
+  const readyBy = Date.now() + options.timeoutMs;
   const id = randomUUID();
   await mkdir(directory, { recursive: true, mode: 0o700 });
   await writeFile(startupPath(id), JSON.stringify(options), { flag: "wx", mode: 0o600 });
   let spawnFailed = false;
-  const child = spawn(process.execPath, [fileURLToPath(import.meta.url), id], {
+  const child = spawn(process.execPath, [fileURLToPath(import.meta.url), id, String(readyBy)], {
     stdio: "ignore", detached: true, windowsHide: true,
   });
   child.on("error", () => { spawnFailed = true; });
   child.unref();
-  const readyBy = Date.now() + options.timeoutMs * 2 + 5_000;
   try {
     while (Date.now() < readyBy && !spawnFailed) {
       const state = await readFile(addressPath(id), "utf8").then(text => {
@@ -79,13 +80,19 @@ export async function startLive(raw: OpenOptions) {
         return parsed.success ? parsed.data : undefined;
       }, () => undefined).catch(() => undefined);
       if (state && !state.ok) throw new RunnerError(state.code);
-      if (state?.ok) return { session: id, idleMs, environment: await connectLive(id, "environment") };
-      await delay(65);
+      const remaining = readyBy - Date.now();
+      if (remaining <= 0) break;
+      if (state?.ok) {
+        const environment = await connectLive(id, "environment", {}, remaining);
+        if (Date.now() >= readyBy) break;
+        return { session: id, idleMs, environment };
+      }
+      await delay(Math.min(65, remaining));
     }
     throw new RunnerError("session_start_timeout");
   } catch (error) {
-    child.kill();
     await Promise.all([startupPath(id), addressPath(id)].map(path => rm(path, { force: true })));
+    if (Date.now() >= readyBy) throw new RunnerError("session_start_timeout");
     throw error;
   }
 }
@@ -102,17 +109,18 @@ async function body(request: IncomingMessage) {
   return JSON.parse(Buffer.concat(parts).toString("utf8")) as unknown;
 }
 
-async function serve(id: string) {
+async function serve(id: string, readyBy: number) {
   const text = await readFile(startupPath(id), "utf8");
   await rm(startupPath(id), { force: true });
   const configuration = openOptions.parse(JSON.parse(text));
-  const session = await open(configuration);
-  let environment = await session.effective().catch(() => undefined);
+  const session = await openSession(configuration, readyBy - Date.now());
+  let environment: Awaited<ReturnType<typeof session.effective>> | undefined;
   const openedAt = new Date().toISOString();
   const token = randomBytes(32).toString("hex");
   let expiry: ReturnType<typeof setTimeout>;
   let shuttingDown = false;
-  let expiresAt: number;
+  let expiresAt = readyBy;
+  let started = false;
   const reset = () => {
     clearTimeout(expiry);
     expiresAt = Date.now() + idleMs;
@@ -123,7 +131,7 @@ async function serve(id: string) {
     expiry = setTimeout(() => { void shutdown(); }, 330_000);
   };
   const operations: Record<string, (payload: unknown) => unknown> = {
-    environment: () => session.effective(),
+    environment: async () => (environment = await session.effective()),
     status: () => ({ ...session.status(), environment, expiresAt: new Date(expiresAt).toISOString() }),
     observe: payload => session.observe(z.strictObject({
       scope: target.optional(), since: z.uuid().optional(), boxes: z.boolean().optional(),
@@ -148,7 +156,11 @@ async function serve(id: string) {
     preview: payload => session.preview(z.strictObject({ confirmPageContent: z.literal(true) }).parse(payload).confirmPageContent),
     "record-start": payload => session.recordStart(payload),
     "record-stop": () => session.recordStop(),
-    throttle: payload => session.throttle(payload),
+    throttle: async payload => {
+      const result = await session.throttle(payload);
+      environment = await session.effective().catch(() => undefined);
+      return result;
+    },
     capabilities: () => session.capabilities(),
     console: () => session.consoleMessages(),
     storage: () => session.storageSummary(),
@@ -170,13 +182,19 @@ async function serve(id: string) {
       return;
     }
     const touches = operation !== "status";
-    if (touches) hold();
+    if (touches && started) hold();
     try {
       const result = await operations[operation](await body(request));
-      response.end(JSON.stringify(result), () => { if (operation === "close") void shutdown(); });
+      response.end(JSON.stringify(result), () => {
+        if (operation === "environment" && !started && !shuttingDown && Date.now() < readyBy) {
+          started = true;
+          reset();
+        }
+        if (operation === "close") void shutdown();
+      });
     } catch (error) {
       response.writeHead(400).end(JSON.stringify({ code: error instanceof RunnerError ? error.code : errorCode(error) }));
-    } finally { if (touches && !shuttingDown) reset(); }
+    } finally { if (touches && started && !shuttingDown) reset(); }
   });
   async function shutdown() {
     if (shuttingDown) return;
@@ -193,9 +211,11 @@ async function serve(id: string) {
     });
     const address = server.address();
     if (!address || typeof address === "string") throw new RunnerError("session_start_failed");
-    reset();
+    const remaining = readyBy - Date.now();
+    if (remaining <= 0) throw new RunnerError("session_start_timeout");
     await writeFile(addressPath(id), JSON.stringify({ ok: true, port: address.port, token, openedAt,
       profile: configuration.profile }), { mode: 0o600 });
+    if (!started) expiry = setTimeout(() => { void shutdown(); }, Math.max(0, readyBy - Date.now()));
     process.once("SIGINT", () => { void shutdown(); });
     process.once("SIGTERM", () => { void shutdown(); });
   } catch (error) { await shutdown(); throw error; }
@@ -203,9 +223,13 @@ async function serve(id: string) {
 
 if (process.argv[1] && fileURLToPath(import.meta.url).toLowerCase() === process.argv[1].toLowerCase()) {
   const id = z.uuid().parse(process.argv[2]);
-  void serve(id).catch(async error => {
+  const readyBy = z.coerce.number().int().positive().parse(process.argv[3]);
+  void serve(id, readyBy).catch(async error => {
     const code = error instanceof RunnerError ? error.code : errorCode(error);
-    await writeFile(addressPath(id), JSON.stringify({ ok: false, code }), { mode: 0o600 }).catch(() => undefined);
+    if (Date.now() < readyBy) {
+      await writeFile(addressPath(id), JSON.stringify({ ok: false, code }), { mode: 0o600 }).catch(() => undefined);
+      if (Date.now() >= readyBy) await rm(addressPath(id), { force: true }).catch(() => undefined);
+    }
     process.exitCode = 1;
   });
 }

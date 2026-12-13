@@ -77,11 +77,10 @@ export class Session {
 
   static async create(settings: ResolvedEnvironment, options: {
     timeoutMs: number; capture?: Capture; storage?: Storage; locateOnlyVisible?: boolean; signal?: AbortSignal;
-    profileDirectory?: string;
+    profileDirectory?: string; deadline?: number;
   }) {
     const evidence = new Evidence();
     const observation = new Observation(options.capture, evidence);
-    const launch = { headless: !settings.headed, timeout: options.timeoutMs };
     const contextSettings = { ...settings.context, ...applyProfile(options.storage, evidence),
       locateOnlyVisible: options.locateOnlyVisible };
     const directory = options.profileDirectory ? await persistentDirectory(options.profileDirectory) : undefined;
@@ -90,13 +89,17 @@ export class Session {
     let context: BrowserContext | undefined;
     try {
       options.signal?.throwIfAborted();
+      const launch = { headless: !settings.headed, timeout: options.deadline === undefined ? options.timeoutMs :
+        Math.max(1, Math.ceil(options.deadline - performance.now())) };
       if (directory) {
         context = await engines[settings.browser].launchPersistentContext(directory, { ...launch, ...contextSettings });
         browser = context.browser();
       } else {
         browser = await engines[settings.browser].launch(launch);
+        options.signal?.throwIfAborted();
         context = await browser.newContext(contextSettings);
       }
+      options.signal?.throwIfAborted();
       context.setDefaultTimeout(options.timeoutMs);
       context.setDefaultNavigationTimeout(options.timeoutMs);
       await observation.attach(context);
@@ -114,10 +117,10 @@ export class Session {
   }
 
   static async attach(settings: ResolvedEnvironment, config: { browser: "chrome" | "msedge"; profile?: string },
-    url: string, timeout: number) {
+    url: string, timeout: number, timeoutMs = timeout) {
     const { browser, page, release } = await sharedTab(config, url, timeout);
     const evidence = new Evidence();
-    return new Session(browser, page.context(), page, settings, timeout, evidence, new Observation(undefined, evidence),
+    return new Session(browser, page.context(), page, settings, timeoutMs, evidence, new Observation(undefined, evidence),
       "attached", true, release);
   }
 
@@ -290,6 +293,7 @@ export class Session {
           }
           executed++;
           if (options.stopOnNavigation && epoch !== this.epoch && executed < stepCount) {
+            action = "blocked";
             code = "navigation_boundary";
             break;
           }
@@ -311,10 +315,11 @@ export class Session {
         if (check.kind === "count" || check.kind === "field") continue;
         try {
           signal.throwIfAborted();
-          const actual = check.kind === "url" ? this.page.url() :
+          const actual = check.kind === "url" ? new URL(this.page.url()).href :
             check.kind === "text" ? (await (await this.strict(check.target)).innerText({ timeout: deadline(), signal })).trim() :
             (output as Record<string, unknown> | undefined)?.[check.field];
-          results.push({ index, status: actual === check.equals ? "pass" : "fail" });
+          const expected = check.kind === "url" ? new URL(check.equals).href : check.equals;
+          results.push({ index, status: actual === expected ? "pass" : "fail" });
         } catch { results.push({ index, status: "unknown" }); }
       }
       results.push(...await this.observation.verify(windows, marks, options.deadline, signal));
@@ -339,13 +344,13 @@ export class Session {
       locale: navigator.language, timezoneId: Intl.DateTimeFormat().resolvedOptions().timeZone,
       colorScheme: matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light",
       reducedMotion: matchMedia("(prefers-reduced-motion: reduce)").matches ? "reduce" : "no-preference",
+      offline: !navigator.onLine,
     }));
     return { ...screen, id: this.settings.id, engine: this.settings.browser, version: this.browser?.version(),
       device: this.settings.device, configuredViewport: this.page.viewportSize(),
       preset: this.settings.preset, connection: this.connection,
       isMobile: this.settings.context.isMobile ?? false, hasTouch: this.settings.context.hasTouch ?? false,
-      observedTouch: screen.touchPoints > 0 || screen.touchEvents,
-      offline: this.settings.context.offline ?? false };
+      observedTouch: screen.touchPoints > 0 || screen.touchEvents };
   }
 
   async resize(input: unknown) {
@@ -471,17 +476,51 @@ export class Session {
   }
 }
 
-export async function open(raw: OpenOptions): Promise<LiveSession> {
+export function open(raw: OpenOptions): Promise<LiveSession> {
+  return openSession(raw);
+}
+
+export async function openSession(raw: OpenOptions, startupBudgetMs?: number): Promise<LiveSession> {
   const input = openOptions.parse({ ...raw,
     timeoutMs: raw.timeoutMs ?? (raw.connection?.mode === "attached" ? 120_000 : undefined) });
-  const settings = resolveEnvironment(await expandEnvironment(input.environment));
-  if (input.connection.mode === "attached") return Session.attach(settings, input.connection, input.url, input.timeoutMs);
-  const storage = input.profile ? await readProfile(input.profile) : undefined;
-  const session = await Session.create(settings, { ...input, storage,
-    profileDirectory: input.connection.mode === "persistent" ? input.connection.directory : undefined });
-  try {
-    const result = await session.act({ steps: [{ op: "goto", url: input.url }] });
-    if (result.action !== "completed") throw new RunnerError(result.code ?? "navigation_failed");
-    return session;
-  } catch (error) { await session.close().catch(() => undefined); throw error; }
+  const budget = Math.min(input.timeoutMs, startupBudgetMs ?? input.timeoutMs);
+  const expired = new RunnerError("session_start_timeout");
+  if (budget <= 0) throw expired;
+  const deadline = performance.now() + budget;
+  const controller = new AbortController();
+  const { signal } = controller;
+  const remaining = () => {
+    const time = Math.ceil(deadline - performance.now());
+    if (time <= 0) throw expired;
+    return time;
+  };
+  const start = async () => {
+    const settings = resolveEnvironment(await expandEnvironment(input.environment));
+    remaining();
+    const storage = input.profile ? await readProfile(input.profile, { signal, deadline }) : undefined;
+    const timeout = remaining();
+    const session = input.connection.mode === "attached"
+      ? await Session.attach(settings, input.connection, input.url, timeout, input.timeoutMs)
+      : await Session.create(settings, { ...input, storage, signal, deadline,
+        profileDirectory: input.connection.mode === "persistent" ? input.connection.directory : undefined });
+    try {
+      remaining();
+      if (input.connection.mode !== "attached") {
+        const result = await session.execute({ steps: [{ op: "goto", url: input.url }] }, [], { deadline, signal });
+        remaining();
+        if (result.action !== "completed") throw new RunnerError(result.code ?? "navigation_failed");
+      }
+      return session;
+    } catch (error) { await session.close().catch(() => undefined); throw error; }
+  };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const stopped = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      controller.abort(expired);
+      reject(expired);
+    }, budget);
+  });
+  try { return await Promise.race([start(), stopped]); }
+  catch (error) { remaining(); throw error; }
+  finally { clearTimeout(timer); }
 }
