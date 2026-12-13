@@ -43,7 +43,11 @@ node dist/cli.js close --session $live.session
 
 Use the reference printed for the control you want. Use `act --file actions.json` for several steps or explicit checks. `inspect` leaves the current revision valid. `observe --since REVISION` can return bounded changes from the previous observation. `--scope` accepts a JSON role target. A live session expires after ten minutes of inactivity. `pause` returns the token that `resume` requires. Observe after resuming and pass the new revision to each action.
 
+If navigation stops a multi-step `act`, the result reports `navigation_boundary` with executed and skipped counts. Observe the new page before sending the remaining steps.
+
 Pass `--device "iPhone 13"` to apply the Playwright device preset. `--viewport 390x844` on its own changes dimensions only. `--headed` shows the browser window, with Chromium opening the controlled page in the background. `--boxes` and the effective environment describe the emulated page.
+
+`open --timeout MS` sets one startup deadline for profile validation, browser startup, and initial navigation.
 
 Remove `--widths` from `responsive` to discover eligible CSS breakpoints. Add `--file responsive.json` to set a scan range, a sample cap, or an explicitly approved crop directory. The report lists potential overflow, clipping, overlap, and control changes. It restores the previous viewport and invalidates references. Check the coverage fields for complex queries and inaccessible stylesheets.
 
