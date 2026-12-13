@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { cp, mkdtemp, mkdir, readFile, writeFile, rm } from "node:fs/promises";
+import { createServer } from "node:http";
+import { cp, mkdtemp, mkdir, readFile, rename, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after, before } from "node:test";
@@ -207,14 +208,17 @@ test("workspace scripts require approval and a changed digest blocks the next ex
 test("CLI exports a portable results report without output or captured payloads", async () => {
   const results = join(root, "results.json");
   const html = join(root, "report.html");
+  const videoId = "eaf30c9e-40be-4e16-a4cf-6b021d64a665";
   await writeFile(results, JSON.stringify([{ id: "test-job", environmentId: "desktop",
     action: "completed", verification: "failed", elapsedMs: 42, checks: [{ index: 0, status: "fail" }],
+    videoId,
     output: { token: "secret-output" },
   }]));
   await promisify(execFile)(process.execPath, ["dist/cli.js", "report", results, html]);
   const text = await readFile(html, "utf8");
   assert.match(text, /test-job/);
   assert.match(text, /<strong>fail<\/strong>/);
+  assert.ok(text.includes(videoId));
   assert.doesNotMatch(text, /secret-output/);
 });
 
@@ -236,4 +240,34 @@ test("batch video is retained for a failed check and discarded for a passing che
   assert.equal((await readFile(video.path)).subarray(4, 8).toString(), "ftyp");
   assert.equal(passed.verification, "verified");
   assert.equal(passed.videoId, undefined);
+  assert.equal(passed.recordingError, undefined);
+});
+
+test("batch reports when requested video cannot be saved", async () => {
+  const videoDirectory = join(process.env.QA_BROWSER_HOME, "video");
+  const moved = videoDirectory + "-moved";
+  let displaced = false;
+  const server = createServer(async (request, response) => {
+    if (request.url !== "/") { response.writeHead(404).end(); return; }
+    try {
+      await rename(videoDirectory, moved);
+      displaced = true;
+      response.writeHead(200, { "content-type": "text/html" }).end("<h1>Ready</h1>");
+    } catch { response.writeHead(500).end(); }
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const [result] = await run([{
+      id: "unavailable-video",
+      recording: { mode: "always", format: "mp4", confirmPageContent: true },
+      work: { steps: [go("http://127.0.0.1:" + server.address().port)] },
+      checks: [{ kind: "text", target: byRole("heading", "Ready"), equals: "Ready" }],
+    }]);
+    assert.equal(result.verification, "verified");
+    assert.equal(result.videoId, undefined);
+    assert.equal(result.recordingError, "video_unavailable");
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+    if (displaced) await rename(moved, videoDirectory);
+  }
 });
