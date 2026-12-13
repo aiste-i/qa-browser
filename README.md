@@ -123,7 +123,7 @@ Start with `capabilities --session ID` to see which diagnostics the current brow
 | `screenshot --session ID` | `{"path":"fixture.png","confirmPageContent":true,"masks":[".private"]}` |
 | `record-start --session ID` | `{"path":"fixture.webm","confirmPageContent":true}` |
 
-Finish video with `record-stop --session ID`. Use MP4 with Chromium or WebM with a supporting engine. File paths in a live command resolve from the directory where you opened the session. If a batch job requests `"recording": {"mode":"retain-on-failure","format":"mp4","confirmPageContent":true}`, use its returned `videoId` with `video-file ID`.
+Finish video with `record-stop --session ID`. Use MP4 with Chromium or WebM with a supporting engine. File paths in a live command resolve from the directory where you opened the session. If a batch job requests `"recording": {"mode":"retain-on-failure","format":"mp4","confirmPageContent":true}`, use its returned `videoId` with `video-file ID`. The HTML report includes the ID. If the runner cannot save a video it would otherwise retain, the result includes `recordingError` alongside the action and verification outcomes.
 
 Add `"sensitive": true` to steps that enter protected information. This stops active video and suppresses capture until the next non-sensitive step. Video records page pixels directly. Review what the page displays before enabling it.
 

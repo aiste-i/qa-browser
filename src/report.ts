@@ -11,6 +11,8 @@ const rows = z.array(z.object({
     status: z.enum(["pass", "fail", "skipped", "unknown"]),
   })),
   evidenceId: z.uuid().optional(),
+  videoId: z.uuid().optional(),
+  recordingError: z.literal("video_unavailable").optional(),
 })).max(240);
 const escape = (value: string) => value.replaceAll("&", "&amp;").replaceAll("<", "&lt;")
   .replaceAll(">", "&gt;").replaceAll('"', "&quot;");
@@ -22,7 +24,8 @@ export function report(data: unknown) {
     return `<tr><th scope="row">${escape(row.id)}</th><td>${escape(row.environmentId)}</td>
 <td>${row.action}</td><td class="${row.verification}">${row.verification}</td><td>${row.elapsedMs} ms</td>
 <td>${row.code ? escape(row.code) : "—"}</td><td>${checks ? "<ul>" + checks + "</ul>" : "—"}</td>
-<td>${row.evidenceId ? "<code>" + escape(row.evidenceId) + "</code>" : "—"}</td></tr>`;
+<td>${row.evidenceId ? "<code>" + escape(row.evidenceId) + "</code>" : "—"}</td>
+<td>${row.videoId ? "<code>" + escape(row.videoId) + "</code>" : row.recordingError ? "Video unavailable" : "—"}</td></tr>`;
   }).join("\n");
   return `<!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -38,7 +41,7 @@ thead th{background:Canvas;color:CanvasText;white-space:nowrap}ul{margin:0;paddi
 </style>
 <main><h1>Browser runner results</h1><section aria-label="Job results" tabindex="0">
 <table><thead><tr><th>Job</th><th>Environment</th><th>Action</th><th>Verification</th>
-<th>Elapsed</th><th>Code</th><th>Checks</th><th>Evidence ID</th></tr></thead><tbody>${table}</tbody></table>
+<th>Elapsed</th><th>Code</th><th>Checks</th><th>Evidence ID</th><th>Video ID</th></tr></thead><tbody>${table}</tbody></table>
 </section></main></html>
 `;
 }

@@ -13,7 +13,8 @@ import { rememberRun } from "./history.js";
 export type RunOptions = { concurrency?: number; timeoutMs?: number; signal?: AbortSignal; workspace?: string };
 export type Result = Execution & {
   runId: string; id: string; environmentId: string; effectiveEnvironment?: Awaited<ReturnType<Session["effective"]>>;
-  evidenceId?: string; videoId?: string; elapsedMs: number; queueMs: number; truncated: boolean;
+  evidenceId?: string; videoId?: string; recordingError?: "video_unavailable";
+  elapsedMs: number; queueMs: number; truncated: boolean;
 };
 
 const evidenceDirectory = join(dataDir, "evidence");
@@ -110,11 +111,13 @@ export async function run(raw: readonly Job[], options: RunOptions = {}): Promis
         const work = script ? { script } : { steps: (job.work as { steps: Step[] }).steps };
         const execution = await session.execute(work,
           job.checks, { deadline, signal });
+        let recordingError: Result["recordingError"];
         if (job.recording) {
-          await session.recordStop().catch(() => undefined);
-          keepVideo = (job.recording.mode === "always" || execution.action !== "completed" ||
-            execution.verification === "failed" || execution.verification === "unknown") &&
-            !!videoPath && await stat(videoPath).then(info => info.size > 0, () => false);
+          const recorded = await session.recordStop().catch(() => undefined);
+          const shouldRetain = job.recording.mode === "always" || execution.action !== "completed" ||
+            execution.verification === "failed" || execution.verification === "unknown";
+          keepVideo = shouldRetain && !!recorded && "bytes" in recorded && recorded.bytes > 0;
+          if (shouldRetain && !keepVideo) recordingError = "video_unavailable";
         }
         const effectiveEnvironment = !signal.aborted ? await session.effective().catch(() => undefined) : undefined;
         const timeline = session.timeline(0, job.capture?.maxEvents ?? 0);
@@ -123,7 +126,8 @@ export async function run(raw: readonly Job[], options: RunOptions = {}): Promis
           const id = randomUUID();
           await saveEvidence(id, timeline).then(() => { evidenceId = id; }, () => undefined);
         }
-        results[position] = { ...base, ...execution, evidenceId, videoId: keepVideo ? candidateVideo : undefined, effectiveEnvironment,
+        results[position] = { ...base, ...execution, evidenceId, videoId: keepVideo ? candidateVideo : undefined,
+          recordingError, effectiveEnvironment,
           code: execution.code ?? (job.capture && !evidenceId ? "evidence_unavailable" : undefined),
           elapsedMs: Math.round(performance.now() - queueEnd), truncated: timeline.truncated };
       } catch (error) {
